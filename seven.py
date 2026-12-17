@@ -202,16 +202,22 @@ def train(state,rows):
 
 def metrics(z,y,ref=None):
     lp=z.log_softmax(-1)
-    val,idx=z.topk(20,-1)
+    val,idx=z.topk(50,-1)
     at=lambda a:a.gather(1,y[:,None]).squeeze(1)
     actual=at(z)
     out=dict(token=y.int(),logit=actual,logp=at(lp),entropy=-(lp.exp()*lp).sum(1),
              rank=(z>actual[:,None]).sum(1).int()+1,margin=val[:,0]-val[:,1],
              top_id=idx.int(),top_logit=val,top_logp=lp.gather(1,idx))
+    prob=out["top_logp"].exp()
+    out.update(top_prob=prob,prob=out["logp"].exp(),top1_prob=prob[:,0],
+               top5_mass=prob[:,:5].sum(1),tail_mass=(1-prob.sum(1)).clamp(0,1),
+               hit50=(idx==y[:,None]).any(1).float(),hit1=(idx[:,0]==y).float(),
+               entropy_bits=out["entropy"]/math.log(2))
     if ref is not None:
         mix=torch.logaddexp(ref,lp)-math.log(2)
         out.update(kl_ts=(ref.exp()*(ref-lp)).sum(1),kl_st=(lp.exp()*(lp-ref)).sum(1),
                    js=.5*((ref.exp()*(ref-mix)).sum(1)+(lp.exp()*(lp-mix)).sum(1)),
+                   tv=.5*(ref.exp()-lp.exp()).abs().sum(1),
                    agree=(idx[:,0]==ref.argmax(1)).float())
     return lp,out
 
@@ -286,7 +292,7 @@ def score(rows):
                         for l,r in enumerate(block):
                             select=(d["row"]==i+l)&(d["rel"]>=0)
                             avg={key:float(val[select].mean(dtype=np.float64)) for key,val in d.items()
-                                 if key in ("logp","entropy","rank","margin","kl_ts","kl_st","js","agree") and select.any()}
+                                 if val.ndim==1 and key not in ("row","pos","rel","token","logit") and select.any()}
                             summary.append(dict(id=r["id"],split=r["split"],track=track,state=k,
                                                 tokens=int(select.sum()),**avg))
             write(marker,summary)
@@ -316,6 +322,18 @@ def report(rows):
             print(split,s,d)
         out.append(dict(split=split,state=s,track=t,n=len(a),**d))
     write(ROOT/"summary.json",out)
+    # Paired differences use identical teacher or gold prefixes. Positive logp = more likely after SFT.
+    with (ROOT/"paired.jsonl").open("w",encoding="utf8") as fp:
+        for split in ("train","test"):
+            ids=[r["id"] for r in rows if r["split"]==split]
+            for s in STUDENTS:
+                for j,rid in enumerate(ids):
+                    diff=dict(id=rid,split=split,student=s)
+                    for t in ("generation","teacher_text","gold"):
+                        a=groups[split,s,t][j]
+                        b=groups[split,s+"_sft",t][j]
+                        diff[t]={k:b[k]-a[k] for k in a.keys() & b.keys()}
+                    fp.write(json.dumps(diff)+"\n")
 
 
 def smoke():
@@ -330,6 +348,9 @@ def smoke():
         d=measure({"teacher":m,"student":m},[(i,p,y) for i,(p,y) in enumerate(batch)],64,"cpu")["student"]
         assert list(d["rel"])==[-1,0,1,2,0,1] and np.max(abs(d["js"]))<1e-6
         assert list(d["token"])==[2,3,4,5,7,8] and np.max(abs(d["kl_ts"]))<1e-6
+        assert d["top_prob"].shape==(6,50)
+        np.testing.assert_allclose(d["top_prob"].sum(1)+d["tail_mass"],1.,atol=1e-6)
+        assert np.max(d["tv"])<1e-6
         expected=np.mean([-d["logp"][1:4].mean(),-d["logp"][4:].mean()])
     m=get_peft_model(m,LoraConfig(task_type="CAUSAL_LM",r=4,target_modules=["q_proj","v_proj"]))
     optm=torch.optim.AdamW(m.parameters(),lr=.001)
