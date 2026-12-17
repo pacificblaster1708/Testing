@@ -137,7 +137,7 @@ def loss_batch(model,batch,den,dev):
     from torch.utils.checkpoint import checkpoint
     import torch.nn.functional as F
     # Compute the output projection in blocks, avoiding B x L x V retained logits.
-    core=model.get_base_model()
+    core=model
     x,mask=padded([p+y[:-1] for p,y in batch],dev)
     h=core.model(input_ids=x,attention_mask=mask,use_cache=False).last_hidden_state
     def ce(hh,yy):return F.cross_entropy(core.lm_head(hh).float(),yy,reduction="sum")
@@ -151,27 +151,27 @@ def loss_batch(model,batch,den,dev):
 
 def train(state,rows):
     from transformers import AutoTokenizer
-    from peft import LoraConfig,get_peft_model
     torch.manual_seed(SEED)
     tok=AutoTokenizer.from_pretrained(path(state))
     examples=[supervision(tok,state,r,x) for r,x in zip(rows,generated("teacher",rows),strict=True)
               if r["split"]=="train"]
     require(len(examples)==(16 if opt.pilot else 7473),"Wrong SFT set")
-    m=load_model(path(state))
+    from transformers import AutoModelForCausalLM
+    m=AutoModelForCausalLM.from_pretrained(path(state),dtype=torch.float32,
+                attn_implementation="sdpa",use_safetensors=True).to("cuda")
     require(max(len(p)+len(y) for p,y in examples)<=m.config.max_position_embeddings,"SFT context overflow")
-    m=get_peft_model(m,LoraConfig(task_type="CAUSAL_LM",r=16,lora_alpha=32,lora_dropout=0.,
-       target_modules=["q_proj","k_proj","v_proj","o_proj","up_proj","down_proj","gate_proj"]))
+    m.requires_grad_(True)
+    m.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant":False})
     m.train()
     params={k:p for k,p in m.named_parameters() if p.requires_grad}
-    adam=torch.optim.AdamW(params.values(),lr=.0002,weight_decay=.01)
+    adam=torch.optim.AdamW(params.values(),lr=1e-5,weight_decay=.01,fused=True)
     folder=ROOT/(state+"_sft")
     folder.mkdir(exist_ok=True)
     file=folder/"resume.pt"
     start=0
     if file.exists():
         ck=torch.load(file,weights_only=True,map_location="cpu")
-        require(params.keys()==ck["weights"].keys(),"Wrong LoRA state")
-        m.load_state_dict(ck["weights"],strict=False)
+        m.load_state_dict(ck["weights"],strict=True)
         adam.load_state_dict(ck["optimizer"])
         start=ck["step"]
         del ck
@@ -184,20 +184,24 @@ def train(state,rows):
             if step<=start: continue
             adam.zero_grad(set_to_none=True)
             for _,ii in parts(indices,opt.micro):
-                loss=loss_batch(m,[examples[k] for k in ii],len(indices),"cuda")
+                with torch.autocast("cuda",dtype=torch.bfloat16):
+                    loss=loss_batch(m,[examples[k] for k in ii],len(indices),"cuda")
                 loss.backward()
             norm=torch.nn.utils.clip_grad_norm_(list(params.values()),1.,error_if_nonfinite=True)
             adam.step()
-            if step%50==0 or i+8>=len(order):
+            if step%250==0 and step < 2*math.ceil(len(order)/8):
                 tmp=file.with_suffix(".part")
                 torch.save(dict(step=step,optimizer=adam.state_dict(),
-                       weights={k:v.detach().cpu() for k,v in params.items()}),tmp)
+                       weights=m.state_dict()),tmp)
                 tmp.replace(file)
+            if step%25==0 or i+8>=len(order):
                 print(state,"epoch",epoch+1,"examples",min(i+8,len(order)),"grad",norm.item(),flush=True)
-    merged=m.eval().merge_and_unload()
-    merged.save_pretrained(folder/"merged",safe_serialization=True)
+    adam.zero_grad(set_to_none=True)
+    del adam
+    m.eval().to(dtype=torch.bfloat16).save_pretrained(folder/"merged",safe_serialization=True)
     tok.save_pretrained(folder/"merged")
-    write(folder/"trained.json",dict(steps=step,rows=len(examples),epochs=2))
+    write(folder/"trained.json",dict(steps=step,rows=len(examples),epochs=2,method="full_sft",lr=1e-5))
+    file.unlink(missing_ok=True)
 
 
 def metrics(z,y,ref=None):
@@ -338,7 +342,6 @@ def report(rows):
 
 def smoke():
     from transformers import Qwen2Config,Qwen2ForCausalLM
-    from peft import LoraConfig,get_peft_model
     torch.manual_seed(SEED)
     torch.set_num_threads(2)
     m=Qwen2ForCausalLM(Qwen2Config(vocab_size=64,hidden_size=32,intermediate_size=64,
@@ -352,17 +355,20 @@ def smoke():
         np.testing.assert_allclose(d["top_prob"].sum(1)+d["tail_mass"],1.,atol=1e-6)
         assert np.max(d["tv"])<1e-6
         expected=np.mean([-d["logp"][1:4].mean(),-d["logp"][4:].mean()])
-    m=get_peft_model(m,LoraConfig(task_type="CAUSAL_LM",r=4,target_modules=["q_proj","v_proj"]))
+    m.train()
+    m.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant":False})
     optm=torch.optim.AdamW(m.parameters(),lr=.001)
     loss=loss_batch(m,batch,2,"cpu")
     assert abs(expected-loss.item())<1e-5
     loss.backward()
-    assert sum(v.grad.abs().sum() for v in m.parameters() if v.grad is not None)>0
+    assert all(v.requires_grad and v.grad is not None and v.grad.isfinite().all() for v in m.parameters())
+    before=m.model.layers[0].self_attn.q_proj.weight.detach().clone()
     optm.step()
+    assert not torch.equal(before,m.model.layers[0].self_attn.q_proj.weight)
     assert loss_batch(m,batch,2,"cpu").item()!=loss.item()
     assert grade("#### 5\n</think>\n#### 7\n#### 8","#### 7")==("7",True,True)
     assert grade("3 + 4","#### 7")[0] is None
-    print("CPU smoke passed: token alignment, divergence, response-only CE, LoRA update, grading")
+    print("CPU smoke passed: token alignment, divergence, response-only CE, full SFT update, grading")
 
 def main():
     global ROOT,opt,torch
